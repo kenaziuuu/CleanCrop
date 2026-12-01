@@ -1,0 +1,30 @@
+.gradle/
+.idea/
+**/build/
+local.properties
+*.iml
+
+# Build artifacts and local signing material
+*.apk
+*.aab
+*.ipa
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.mobileprovision
+*.dpapi
+android-signing-lineage.bin
+keystore.properties
+signing.properties
+历史版本/
+发布/
+
+# Xcode / Swift
+DerivedData/
+.build/
+.swiftpm/
+xcuserdata/
+*.xcuserstate
+.DS_Store
+Thumbs.db
