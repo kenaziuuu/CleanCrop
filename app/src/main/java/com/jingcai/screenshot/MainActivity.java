@@ -14,10 +14,13 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.media.projection.MediaProjectionConfig;
+import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
+import android.provider.Settings;
 import android.util.Log;
 import android.util.LruCache;
 import android.view.Gravity;
@@ -31,6 +34,8 @@ import android.widget.GridView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -50,6 +55,8 @@ public final class MainActivity extends Activity {
     private static final String TAG = "CleanCrop";
     private static final int PICK_IMAGES = 100;
     private static final int PICK_FOLDER = 101;
+    private static final int ALLOW_FLOATING = 102;
+    private static final int ALLOW_CAPTURE = 103;
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
     private static final int BACKGROUND = 0xFF111516;
@@ -62,7 +69,7 @@ public final class MainActivity extends Activity {
     private static final int ACCENT_DARK = 0xFF182B1E;
     private static final int AMBER = 0xFFFFD491;
 
-    private enum Screen { HOME, REVIEW, LOCAL, CONFIRMING, SUMMARY, EXPORT, COMPLETE, LIBRARY, RESULT }
+    private enum Screen { HOME, QUEUE, REVIEW, LOCAL, CONFIRMING, SUMMARY, EXPORT, COMPLETE, LIBRARY, RESULT }
     private enum Decision { REVIEW, KEEP, SKIP }
 
     private static final class Item {
@@ -128,6 +135,11 @@ public final class MainActivity extends Activity {
     private final List<Item> items = new ArrayList<>();
     private ImageStore store;
     private SaveFolders folders;
+    private FloatingCaptureQueue captureQueue;
+    private final Runnable queueListener = this::refreshCaptureQueue;
+    private Button queueButton;
+    private LinearLayout queueRows;
+    private TextView queueStatus;
     private SaveFolders.Folder batchFolder = SaveFolders.ALBUM;
     private boolean pickingDefaultFolder;
     private FrameLayout root;
@@ -163,6 +175,7 @@ public final class MainActivity extends Activity {
         super.onCreate(savedState);
         store = new ImageStore(getContentResolver());
         folders = new SaveFolders(this);
+        captureQueue = FloatingCaptureQueue.get(this);
         if (Build.VERSION.SDK_INT >= 30) {
             getWindow().setDecorFitsSystemWindows(false);
         } else {
@@ -214,6 +227,19 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        captureQueue.addListener(queueListener);
+        refreshCaptureQueue();
+    }
+
+    @Override
+    protected void onStop() {
+        captureQueue.removeListener(queueListener);
+        super.onStop();
+    }
+
+    @Override
     public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
         show(screen);
@@ -256,7 +282,7 @@ public final class MainActivity extends Activity {
                 clearBatch();
                 show(Screen.HOME);
             }
-            case LIBRARY -> show(Screen.HOME);
+            case LIBRARY, QUEUE -> show(Screen.HOME);
             case RESULT -> show(Screen.LIBRARY);
         }
     }
@@ -265,6 +291,7 @@ public final class MainActivity extends Activity {
         screen = target;
         switch (target) {
             case HOME -> showHome();
+            case QUEUE -> showCaptureQueue();
             case REVIEW -> showReview();
             case LOCAL -> showLocal();
             case CONFIRMING -> showProgress("全部确认", "正在确认裁剪范围", R.string.confirm_progress);
@@ -278,6 +305,9 @@ public final class MainActivity extends Activity {
 
     private void startPage() {
         viewVersion++;
+        queueButton = null;
+        queueRows = null;
+        queueStatus = null;
         dimensions = null;
         cropStatus = null;
         precisionValue = null;
@@ -341,6 +371,14 @@ public final class MainActivity extends Activity {
         Button choose = button("＋  选择截图", true, this::pickImages);
         choose.setEnabled(!picking);
         add(content, choose, MATCH, 58);
+        space(content, 10);
+        LinearLayout floatingActions = row();
+        weight(floatingActions, button("悬浮截图", false, this::showFloatingCaptureOptions), 50);
+        gap(floatingActions, 8);
+        queueButton = button("裁剪队列", false, () -> show(Screen.QUEUE));
+        weight(floatingActions, queueButton, 50);
+        add(content, floatingActions, MATCH, WRAP);
+        refreshCaptureQueue();
         space(content, 22);
         LinearLayout folder = row();
         folder.setPadding(dp(14), dp(12), dp(14), dp(12));
@@ -360,6 +398,200 @@ public final class MainActivity extends Activity {
         add(content, folder, MATCH, WRAP);
     }
 
+    private void showFloatingCaptureOptions() {
+        if (FloatingCaptureService.isRunning()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("悬浮截图已开启")
+                    .setMessage("双击小球自动裁剪，单击小球查看最近的悬浮截图。")
+                    .setNegativeButton("关闭悬浮截图", (dialog, which) ->
+                            stopService(new Intent(this, FloatingCaptureService.class)))
+                    .setPositiveButton("继续使用", null)
+                    .show();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("开启悬浮截图")
+                .setMessage("请允许净裁显示在其他应用上层，并在系统提示中允许捕获屏幕。双击小球可把当前画面加入裁剪队列。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("开启", (dialog, which) -> {
+                    if (Settings.canDrawOverlays(this)) {
+                        requestScreenCapture();
+                        return;
+                    }
+                    try {
+                        startActivityForResult(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:" + getPackageName())), ALLOW_FLOATING);
+                    } catch (ActivityNotFoundException ex) {
+                        toast("请在系统设置中允许净裁显示在其他应用上层");
+                    }
+                })
+                .show();
+    }
+
+    private void showCaptureQueue() {
+        startPage();
+        header("裁剪队列", "", this::handleBack);
+        queueStatus = label("", 14, MUTED, false);
+        queueStatus.setPadding(dp(18), dp(2), dp(18), dp(10));
+        queueStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        add(page, queueStatus, MATCH, WRAP);
+        queueRows = scroller(page);
+        queueRows.setPadding(dp(18), dp(2), dp(18), dp(12));
+        refreshCaptureQueue();
+    }
+
+    private void refreshCaptureQueue() {
+        int pending = captureQueue.pendingCount();
+        if (queueButton != null) queueButton.setText(pending == 0 ? "裁剪队列" : "裁剪队列 · " + pending);
+        if (queueRows == null) return;
+        List<FloatingCaptureQueue.Task> tasks = captureQueue.tasks();
+        queueStatus.setText(pending == 0 ? "没有待裁剪的截图" : "还有 " + pending + " 张待处理");
+        queueRows.removeAllViews();
+        if (tasks.isEmpty()) {
+            space(queueRows, 20);
+            add(queueRows, label("双击悬浮球即可添加截图", 16, TEXT, true), MATCH, WRAP);
+            return;
+        }
+        SimpleDateFormat time = new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
+        for (int i = tasks.size() - 1; i >= 0; i--) {
+            FloatingCaptureQueue.Task task = tasks.get(i);
+            LinearLayout card = row();
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setPadding(dp(8), dp(8), dp(8), dp(8));
+            card.setBackground(surface(SURFACE, BORDER, 14));
+            ImageView thumbnail = new ImageView(this);
+            if (task.state == FloatingCaptureQueue.State.SAVED) {
+                loadThumbnail(thumbnail, task.capture.output().uri());
+            } else thumbnail.setImageBitmap(task.thumbnail);
+            thumbnail.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            thumbnail.setBackground(surface(DEEP, 0, 6));
+            thumbnail.setClipToOutline(true);
+            thumbnail.setContentDescription("预览截图 " + task.number);
+            thumbnail.setFocusable(true);
+            thumbnail.setOnClickListener(view -> previewQueueTask(task));
+            add(card, thumbnail, 55, 61);
+            gap(card, 9);
+            LinearLayout detail = vertical();
+            add(detail, label("截图 " + task.number + " · " + time.format(new Date(task.time)),
+                    14, TEXT, true), MATCH, WRAP);
+            String state = switch (task.state) {
+                case WAITING -> "等待裁剪";
+                case CROPPING -> "正在裁剪和保存";
+                case SAVED -> task.deleteFailed ? "删除失败，可重试"
+                        : task.capture.suggested() ? "已保存裁剪图" : "已保存整张截图";
+                case FAILED -> "处理失败";
+                case REMOVING -> "正在移除";
+            };
+            add(detail, label(state, 13, task.state == FloatingCaptureQueue.State.FAILED
+                    || task.deleteFailed ? AMBER : MUTED, false), MATCH, WRAP);
+            weight(card, detail, WRAP);
+            Button delete = button("删除", false, () -> removeQueueTask(task));
+            delete.setContentDescription("删除截图 " + task.number);
+            delete.setEnabled(task.state != FloatingCaptureQueue.State.REMOVING);
+            add(card, delete, WRAP, 44);
+            add(queueRows, card, MATCH, WRAP);
+            space(queueRows, 7);
+        }
+    }
+
+    private void previewQueueTask(FloatingCaptureQueue.Task task) {
+        ImageView original = new ImageView(this);
+        original.setImageBitmap(task.thumbnail);
+        original.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        original.setContentDescription("原截图");
+        FrameLayout display = new FrameLayout(this);
+        display.setBackgroundColor(DEEP);
+        display.addView(original, new FrameLayout.LayoutParams(MATCH, MATCH));
+        int height = Math.max(120, Math.min(380, getResources().getConfiguration().screenHeightDp - 225));
+        LinearLayout content = vertical();
+        content.setPadding(dp(16), 0, dp(16), 0);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("截图 " + task.number)
+                .setView(content).setPositiveButton("关闭", null).create();
+        if (task.state != FloatingCaptureQueue.State.SAVED) {
+            add(content, display, MATCH, height);
+            dialog.show();
+            return;
+        }
+
+        ImageStore.Capture capture = task.capture;
+        String resultLabel = capture.suggested() ? "裁剪图" : "保存图";
+        ImageView result = new ImageView(this);
+        result.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        result.setContentDescription(capture.suggested() ? "裁剪后的图片" : "已保存的图片");
+        TextView status = label("正在读取已保存的图片…", 14, MUTED, false);
+        status.setGravity(Gravity.CENTER);
+        FrameLayout resultPanel = new FrameLayout(this);
+        resultPanel.addView(result, new FrameLayout.LayoutParams(MATCH, MATCH));
+        resultPanel.addView(status, new FrameLayout.LayoutParams(MATCH, MATCH));
+        display.addView(resultPanel, new FrameLayout.LayoutParams(MATCH, MATCH));
+
+        RadioGroup choices = new RadioGroup(this);
+        choices.setOrientation(LinearLayout.HORIZONTAL);
+        RadioButton resultChoice = new RadioButton(this);
+        resultChoice.setId(View.generateViewId());
+        resultChoice.setText(resultLabel);
+        RadioButton originalChoice = new RadioButton(this);
+        originalChoice.setId(View.generateViewId());
+        originalChoice.setText("原图");
+        for (RadioButton choice : new RadioButton[]{resultChoice, originalChoice}) {
+            choices.addView(choice, new RadioGroup.LayoutParams(0, dp(44), 1));
+        }
+        choices.setOnCheckedChangeListener((group, checked) -> {
+            boolean showResult = checked == resultChoice.getId();
+            original.setVisibility(showResult ? View.GONE : View.VISIBLE);
+            resultPanel.setVisibility(showResult ? View.VISIBLE : View.GONE);
+        });
+        choices.check(resultChoice.getId());
+        add(content, choices, MATCH, WRAP);
+        add(content, display, MATCH, height);
+        dialog.show();
+
+        thumbnails.execute(() -> {
+            try {
+                Bitmap bitmap = store.preview(capture.output().uri());
+                runOnUiThread(() -> {
+                    if (!isDestroyed() && dialog.isShowing()) {
+                        result.setImageBitmap(bitmap);
+                        status.setVisibility(View.GONE);
+                    }
+                });
+            } catch (Exception | OutOfMemoryError ex) {
+                Log.w(TAG, "Could not preview queued result", ex);
+                runOnUiThread(() -> {
+                    if (!isDestroyed() && dialog.isShowing()) status.setText("无法读取已保存的图片");
+                });
+            }
+        });
+    }
+
+    private void removeQueueTask(FloatingCaptureQueue.Task task) {
+        if (task.state != FloatingCaptureQueue.State.SAVED) {
+            captureQueue.remove(task);
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("删除截图 " + task.number)
+                .setMessage("这张图已经保存。删除后，保存位置中的图片也会移除。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("删除图片", (dialog, which) -> captureQueue.remove(task))
+                .show();
+    }
+
+    private void requestScreenCapture() {
+        MediaProjectionManager manager = getSystemService(MediaProjectionManager.class);
+        if (manager == null) {
+            toast("当前设备无法开启屏幕捕获");
+            return;
+        }
+        try {
+            Intent consent = Build.VERSION.SDK_INT >= 34
+                    ? manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                    : manager.createScreenCaptureIntent();
+            startActivityForResult(consent, ALLOW_CAPTURE);
+        } catch (ActivityNotFoundException ex) {
+            toast("当前设备无法开启屏幕捕获");
+        }
+    }
+
     private void pickImages() {
         if (picking) return;
         picking = true;
@@ -370,6 +602,23 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == ALLOW_FLOATING) {
+            if (Settings.canDrawOverlays(this)) requestScreenCapture();
+            else toast("尚未允许净裁显示在其他应用上层");
+            return;
+        }
+        if (request == ALLOW_CAPTURE) {
+            if (result == RESULT_OK && data != null && Settings.canDrawOverlays(this)) {
+                try {
+                    startForegroundService(new Intent(this, FloatingCaptureService.class)
+                            .putExtra(FloatingCaptureService.CONSENT, data));
+                } catch (RuntimeException ex) {
+                    Log.w(TAG, "Could not start floating capture", ex);
+                    toast("无法开启悬浮截图，请重试");
+                }
+            }
+            return;
+        }
         if (request == PICK_FOLDER) {
             if (result == RESULT_OK && data != null && data.getData() != null) receiveFolder(data);
             return;
@@ -501,6 +750,7 @@ public final class MainActivity extends Activity {
         modes.setPadding(dp(3), dp(3), dp(3), dp(3));
         modes.setBackground(surface(SURFACE, BORDER, 13));
         Button frame = segment("裁剪框", !showEffect, () -> {
+            if (showEffect) precisionEdge = 0;
             showEffect = false;
             showReview();
         });
@@ -543,9 +793,11 @@ public final class MainActivity extends Activity {
 
         if (board != null) {
             LinearLayout tools = row();
-            Button adjust = button(precisionEdge == 0 ? "微调边缘" : "收起微调", false, () -> {
+            String adjustLabel = showEffect
+                    ? (precisionEdge == 0 ? "修剪边缘" : "收起修剪")
+                    : (precisionEdge == 0 ? "微调边缘" : "收起微调");
+            Button adjust = button(adjustLabel, false, () -> {
                 precisionEdge = precisionEdge == 0 ? CropBoard.TOP : 0;
-                showEffect = false;
                 showReview();
             });
             add(tools, adjust, WRAP, 44);
@@ -863,16 +1115,23 @@ public final class MainActivity extends Activity {
         }
         add(panel, edges, MATCH, 43);
         LinearLayout steps = row();
-        for (int step : new int[]{-5, -1, 0, 1, 5}) {
-            if (step == 0) {
-                precisionValue = label("", 13, TEXT, true);
-                precisionValue.setGravity(Gravity.CENTER);
-                weight(steps, precisionValue, 44);
-            } else {
-                Button adjust = segment(step > 0 ? "+" + step : "−" + (-step), false,
-                        () -> nudge(item, step));
-                adjust.setContentDescription((step > 0 ? "增加 " : "减少 ") + Math.abs(step) + " 像素");
-                weight(steps, adjust, 44);
+        if (showEffect) {
+            int inward = (precisionEdge == CropBoard.RIGHT || precisionEdge == CropBoard.BOTTOM) ? -1 : 1;
+            weight(steps, segment("外扩 1 px", false, () -> nudge(item, -inward)), 44);
+            weight(steps, segment("内收 1 px", false, () -> nudge(item, inward)), 44);
+            weight(steps, segment("内收 3 px", false, () -> nudge(item, inward * 3)), 44);
+        } else {
+            for (int step : new int[]{-5, -1, 0, 1, 5}) {
+                if (step == 0) {
+                    precisionValue = label("", 13, TEXT, true);
+                    precisionValue.setGravity(Gravity.CENTER);
+                    weight(steps, precisionValue, 44);
+                } else {
+                    Button adjust = segment(step > 0 ? "+" + step : "−" + (-step), false,
+                            () -> nudge(item, step));
+                    adjust.setContentDescription((step > 0 ? "增加 " : "减少 ") + Math.abs(step) + " 像素");
+                    weight(steps, adjust, 44);
+                }
             }
         }
         add(panel, steps, MATCH, 44);

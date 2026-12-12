@@ -36,9 +36,9 @@ final class CropDetector {
         // The user has identified the subject. Only peel away flat padding with a clear edge.
         int left = matteInset(pixels, 0, 1, width, height, width);
         int right = width - matteInset(pixels, width - 1, -1, width - left, height, width);
-        int top = matteInset(pixels, left, width, height, right - left, 1);
-        int bottom = height - matteInset(pixels, (height - 1) * width + left,
-                -width, height - top, right - left, 1);
+        int top = horizontalMatteInset(pixels, left, width, height, right - left);
+        int bottom = height - horizontalMatteInset(pixels, (height - 1) * width + left,
+                -width, height - top, right - left);
         if (top > 0 || bottom < height) {
             int offset = top * width;
             if (left == 0) left = matteInset(pixels, offset, 1, right, bottom - top, width);
@@ -46,6 +46,48 @@ final class CropDetector {
                     width - left, bottom - top, width);
         }
         return new Bounds(left, top, right, bottom, left > 0 || top > 0 || right < width || bottom < height);
+    }
+
+    private static int horizontalMatteInset(int[] pixels, int origin, int step, int depth, int span) {
+        // A screenshot may start above a white sheet and include its gray drag handle.
+        // Look for a sustained white strip followed by a strong edge across the image.
+        if (depth >= 16 && span >= 16) {
+            int samples = Math.min(192, span);
+            int leadingLimit = Math.min(96, depth / 6);
+            int scanLimit = Math.min(depth - 8, depth / 2);
+            int minimumBand = Math.max(6, depth / 60);
+            int length = 0;
+            for (int line = 0; line <= scanLimit; line++) {
+                if (length == 0 && line > leadingLimit) break;
+                int start = origin + line * step;
+                int light = 0;
+                for (int i = 0; i < samples; i++) {
+                    if (lightMatte(pixels[start + i * (span - 1) / (samples - 1)])) light++;
+                }
+                if (light * 100 >= samples * 70) {
+                    length++;
+                    continue;
+                }
+                if (length >= minimumBand) {
+                    int strong = 0;
+                    for (int i = 0; i < samples; i++) {
+                        int at = start + i * (span - 1) / (samples - 1);
+                        int before = pixels[at - step];
+                        if (lightMatte(before) && matteDistance(before, pixels[at]) >= 55
+                                && matteDistance(before, pixels[at + step]) >= 55) strong++;
+                    }
+                    if (strong * 100 >= samples * 60) return line;
+                }
+                length = 0;
+            }
+        }
+        return matteInset(pixels, origin, step, depth, span, 1);
+    }
+
+    private static boolean lightMatte(int pixel) {
+        int red = pixel >>> 16 & 255, green = pixel >>> 8 & 255, blue = pixel & 255;
+        int low = Math.min(red, Math.min(green, blue));
+        return pixel >>> 24 >= 240 && low >= 235 && Math.max(red, Math.max(green, blue)) - low <= 18;
     }
 
     private static int matteInset(int[] pixels, int origin, int step, int depth, int span, int across) {

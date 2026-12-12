@@ -1,27 +1,24 @@
 # 在 GitHub 发布安卓版
 
-## 1. 上传源码
+## 1. 推送源码和版本标签
 
-在 GitHub 点 **New repository**，仓库名可填 **Jingcai**。如果希望任何人都能下载安装包，选择 **Public**。创建空仓库，保留现有项目中的 README 和 `.gitignore`。 [GitHub 官方上传指南](https://docs.github.com/en/migrations/importing-source-code/using-the-command-line-to-import-source-code/adding-locally-hosted-code-to-github?platform=windows)
-
-在 `D:\project\app\JC` 打开 PowerShell。把示例里的 `你的用户名` 换成自己的 GitHub 用户名，再运行以下命令。按 Git 提示登录 GitHub。
+在 `D:\project\app\JC` 打开 PowerShell。将本地的安卓版发布提交和标签推送到现有 CleanCrop 仓库。按 Git 提示登录 GitHub。
 
 ```powershell
-git remote add origin https://github.com/你的用户名/Jingcai.git
-git push -u origin main
+git push --atomic origin main refs/tags/净裁_v1.4.1
 ```
 
 ## 2. 填写 Release
 
-在仓库打开 **Releases → Draft a new release**。按下面的值填写。 [GitHub 官方发布指南](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)
+打开 [CleanCrop 新建 Release 页面](https://github.com/kenaziuuu/CleanCrop/releases/new)，按下表填写。 [GitHub 官方发布指南](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)
 
 | 表单项 | 填法 |
 | --- | --- |
-| **Choose a tag** | 输入 `v1.2.1`，点 **Create new tag** |
-| **Target** | 选 `main` |
-| **Release title** | `净裁 v1.2.1 · Android` |
-| **Describe this release** | 粘贴 [发布正文](releases/android-v1.2.1.md) 的全文 |
-| **Attach binaries** | 上传项目「发布」目录里的 `Jingcai-1.2.1-android.apk` 和 `SHA256SUMS.txt` |
+| **Choose a tag** | 选已有的 `净裁_v1.4.1` |
+| **Previous tag** | 如果显示此项，选 `净裁_v1.2.1` |
+| **Release title** | `净裁CleanCrop v1.4.1 · Android` |
+| **Describe this release** | 粘贴 [发布正文](releases/android-v1.4.1.md) 的全文 |
+| **Attach binaries** | 上传项目「发布」目录里的 `Jingcai-1.4.1-android.apk` 和 `SHA256SUMS.txt` |
 | **This is a pre-release** | 保持未勾选 |
 | **Set as the latest release** | 如果显示此项，勾选 |
 

@@ -11,8 +11,8 @@ android {
         applicationId 'com.jingcai.screenshot'
         minSdk 29
         targetSdk 35
-        versionCode 5
-        versionName '1.2.1'
+        versionCode 9
+        versionName '1.4.1'
     }
 
     compileOptions {

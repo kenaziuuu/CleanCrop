@@ -23,6 +23,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 final class ImageStore {
     private static final Uri COLLECTION = MediaStore.Images.Media.getContentUri(
@@ -36,9 +37,12 @@ final class ImageStore {
     private static final String PENDING = MediaStore.Images.Media.IS_PENDING;
     private static final String ADDED = MediaStore.Images.Media.DATE_ADDED;
     private static final String PREFIX = "净裁_";
+    private static final String FLOATING_PREFIX = PREFIX + "悬浮_";
+    private static final int DETECTION_SIZE = 2560;
 
     record Review(Bitmap bitmap, Size size, Rect crop, boolean suggested) {}
     record Result(Uri uri, int width, int height) {}
+    record Capture(Result output, boolean suggested) {}
     record Photo(Uri uri, String name, String album) {}
     private record SavedFile(String name, long date, Result result) {}
 
@@ -72,7 +76,7 @@ final class ImageStore {
 
     Review review(Uri uri, boolean detect, Rect region) throws IOException {
         Size[] original = new Size[1];
-        int limit = detect ? 2560 : 1920;
+        int limit = detect ? DETECTION_SIZE : 1920;
         Bitmap bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(resolver, uri),
                 (decoder, info, source) -> {
                     decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
@@ -90,11 +94,7 @@ final class ImageStore {
         if (detect) {
             int sampleWidth = bitmap.getWidth();
             int sampleHeight = bitmap.getHeight();
-            int[] pixels = new int[sampleWidth * sampleHeight];
-            bitmap.getPixels(pixels, 0, sampleWidth, 0, 0, sampleWidth, sampleHeight);
-            CropDetector.Bounds bounds = region == null
-                    ? CropDetector.detect(pixels, sampleWidth, sampleHeight)
-                    : CropDetector.detectLocal(pixels, sampleWidth, sampleHeight);
+            CropDetector.Bounds bounds = detect(bitmap, region != null);
             crop.set(area.left + scale(bounds.left(), sampleWidth, area.width()),
                     area.top + scale(bounds.top(), sampleHeight, area.height()),
                     area.left + scale(bounds.right(), sampleWidth, area.width()),
@@ -102,6 +102,14 @@ final class ImageStore {
             suggested = bounds.suggested();
         }
         return new Review(bitmap, original[0], crop, suggested);
+    }
+
+    private static CropDetector.Bounds detect(Bitmap bitmap, boolean local) {
+        int width = bitmap.getWidth(), height = bitmap.getHeight();
+        int[] pixels = new int[width * height];
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
+        return local ? CropDetector.detectLocal(pixels, width, height)
+                : CropDetector.detect(pixels, width, height);
     }
 
     private static void configureRegion(ImageDecoder decoder, Size image, Rect region, int limit) {
@@ -157,6 +165,53 @@ final class ImageStore {
             } finally {
                 bitmap.recycle();
             }
+        }
+    }
+
+    Capture saveCapture(Bitmap screen, String captureId, SaveFolders.Folder folder,
+                        BooleanSupplier cancelled) throws IOException {
+        if (cancelled.getAsBoolean()) return null;
+        int width = screen.getWidth(), height = screen.getHeight();
+        int longSide = Math.max(width, height);
+        Bitmap sample = longSide <= DETECTION_SIZE ? screen : Bitmap.createScaledBitmap(screen,
+                Math.max(1, scale(width, longSide, DETECTION_SIZE)),
+                Math.max(1, scale(height, longSide, DETECTION_SIZE)), true);
+        Bitmap result = screen;
+        try {
+            CropDetector.Bounds bounds = detect(sample, false);
+            if (cancelled.getAsBoolean()) return null;
+            if (bounds.suggested()) {
+                int left = scale(bounds.left(), sample.getWidth(), width);
+                int top = scale(bounds.top(), sample.getHeight(), height);
+                int right = scale(bounds.right(), sample.getWidth(), width);
+                int bottom = scale(bounds.bottom(), sample.getHeight(), height);
+                result = Bitmap.createBitmap(screen, left, top, right - left, bottom - top);
+            }
+            String filename = FLOATING_PREFIX + captureId + ".png";
+            synchronized (ImageStore.class) {
+                if (cancelled.getAsBoolean()) return null;
+                Uri uri = folder.tree() == null ? publishCrop(result, filename)
+                        : publishDocument(result, folder.tree(), filename);
+                return new Capture(new Result(uri, result.getWidth(), result.getHeight()), bounds.suggested());
+            }
+        } finally {
+            if (result != screen) result.recycle();
+            if (sample != screen) sample.recycle();
+        }
+    }
+
+    boolean deleteCapture(Result result) throws IOException {
+        Uri uri = result.uri();
+        boolean document = DocumentsContract.isTreeUri(uri);
+        try {
+            if (document ? DocumentsContract.deleteDocument(resolver, uri)
+                    : resolver.delete(uri, null, null) != 0) return true;
+        } catch (FileNotFoundException ex) {
+            return true;
+        }
+        String idColumn = document ? Document.COLUMN_DOCUMENT_ID : ID;
+        try (Cursor cursor = resolver.query(uri, new String[]{idColumn}, null, null, null)) {
+            return cursor != null && !cursor.moveToFirst();
         }
     }
 
@@ -275,13 +330,22 @@ final class ImageStore {
     }
 
     List<Result> results(List<SaveFolders.Folder> folders) {
+        return results(folders, false);
+    }
+
+    List<Result> floatingResults(List<SaveFolders.Folder> folders) {
+        return results(folders, true);
+    }
+
+    private List<Result> results(List<SaveFolders.Folder> folders, boolean floatingOnly) {
         List<SavedFile> rows = new ArrayList<>();
         Set<String> names = new HashSet<>();
+        String prefix = floatingOnly ? FLOATING_PREFIX : PREFIX;
         try (Cursor cursor = resolver.query(COLLECTION, new String[]{ID, WIDTH, HEIGHT, NAME, ADDED},
                 LOCATION + " = ? AND " + PENDING + " = 0", new String[]{PATH}, null)) {
             while (cursor != null && cursor.moveToNext()) {
                 String name = cursor.getString(3);
-                if (!outputName(name) || !names.add(name)) continue;
+                if (!outputName(name, prefix) || !names.add(name)) continue;
                 rows.add(new SavedFile(name, cursor.getLong(4) * 1000,
                         new Result(ContentUris.withAppendedId(COLLECTION, cursor.getLong(0)),
                                 cursor.getInt(1), cursor.getInt(2))));
@@ -294,7 +358,7 @@ final class ImageStore {
                     Document.COLUMN_LAST_MODIFIED)) {
                 while (cursor != null && cursor.moveToNext()) {
                     String name = cursor.getString(1);
-                    if (!outputName(name) || !names.add(name)) continue;
+                    if (!outputName(name, prefix) || !names.add(name)) continue;
                     Uri uri = DocumentsContract.buildDocumentUriUsingTree(tree, cursor.getString(0));
                     rows.add(new SavedFile(name, cursor.getLong(2), new Result(uri, 0, 0)));
                 }
@@ -302,14 +366,15 @@ final class ImageStore {
                 Log.w("CleanCrop", "Could not list outputs in a preset folder", ex);
             }
         }
-        rows.sort(Comparator.comparingLong(SavedFile::date).thenComparing(SavedFile::name).reversed());
+        rows.sort((floatingOnly ? Comparator.comparing(SavedFile::name)
+                : Comparator.comparingLong(SavedFile::date).thenComparing(SavedFile::name)).reversed());
         List<Result> results = new ArrayList<>(rows.size());
         for (SavedFile row : rows) results.add(row.result());
         return results;
     }
 
-    private static boolean outputName(String name) {
-        return name != null && name.startsWith(PREFIX) && name.endsWith(".png");
+    private static boolean outputName(String name, String prefix) {
+        return name != null && name.startsWith(prefix) && name.endsWith(".png");
     }
 
     Bitmap thumbnail(Uri uri, int size) throws IOException {
